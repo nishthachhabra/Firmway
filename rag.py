@@ -21,7 +21,7 @@ from embeddings import embed_text, build_company_text
 logger = logging.getLogger(__name__)
 
 _client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-TOP_K = int(os.getenv("TOP_K", "8"))
+TOP_K = int(os.getenv("TOP_K", "15"))
 
 # ---------------------------------------------------------------------------
 # Step 1: Query analysis
@@ -29,19 +29,49 @@ TOP_K = int(os.getenv("TOP_K", "8"))
 
 _ANALYSIS_SYSTEM = """You are a query-analysis assistant for a database of German manufacturing companies.
 
+IMPORTANT: Location data in the database is stored as CITY names, not region/state names.
+When a user mentions a German state or region, expand it to its major cities for the semantic_query,
+and do NOT put the region name in the location filter (it won't match).
+
+German state → major cities mapping:
+  Hessen/Hesse        → Frankfurt, Wiesbaden, Kassel, Darmstadt, Hanau, Offenbach
+  Bayern/Bavaria      → Munich, Nuremberg, Augsburg, Regensburg, Würzburg
+  Baden-Württemberg   → Stuttgart, Karlsruhe, Freiburg, Heidelberg, Mannheim, Ulm
+  NRW                 → Düsseldorf, Cologne, Dortmund, Essen, Duisburg
+  Niedersachsen       → Hanover, Braunschweig, Osnabrück, Wolfsburg
+  Sachsen             → Dresden, Leipzig, Chemnitz
+  Brandenburg/Berlin  → Berlin, Potsdam
+  Hamburg             → Hamburg
+  Bremen              → Bremen
+
+IMPORTANT: The database contains German company descriptions. Expand product/technical terms
+into related German words, industry categories, and synonyms in your semantic_query and keywords.
+
+Product term expansions (always include these in keywords):
+  control valves      → valve, armaturen, SAMSON, flow control, process control, fluid, instrumentation
+  pumps               → pump, Pumpe, fluid, flow
+  sensors             → sensor, Sensor, measurement, instrumentation, automation
+  bearings            → bearing, Lager, mechanical
+  conveyor            → conveyor, Förder, logistics, material handling
+  compressors         → compressor, Kompressor, pneumatic
+  filters             → filter, filtration, Filtration
+  gears/gearbox       → gear, Getriebe, transmission
+  hydraulics          → hydraulic, Hydraulik, fluid power
+  electronics/PCB     → electronics, Elektronik, electrical
+
 Given a natural-language question, extract:
   - "filters": a dict with any of these keys (only include if clearly stated):
         industry  (string, partial name e.g. "medical")
-        location  (string, partial city/region e.g. "Bavaria")
+        location  (string, use a CITY name only, e.g. "Frankfurt" not "Hessen")
         size      (string, partial e.g. "1,001-5,000")
         type      (string, e.g. "Privately Held")
         annual_revenue (string, e.g. "200M-500M")
-  - "semantic_query": a concise English phrase (≤ 20 words) capturing the
-        *semantic intent* to embed and search by – strip filter words already
-        handled above.
-  - "keywords": list of 2-5 keywords for fallback keyword search.
-  - "is_aggregation": true if the question asks for counts/lists rather
-        than details about specific companies.
+  - "semantic_query": a rich phrase including product synonyms, German terms, and city names.
+  - "keywords": list of 4-8 keywords including German synonyms and city names.
+  - "is_aggregation": true if the question asks for counts/lists.
+
+If the user mentions a German state/region, do NOT set a location filter.
+Instead put the major cities in the semantic_query and keywords.
 
 Return ONLY valid JSON, no extra text."""
 
@@ -83,21 +113,42 @@ def analyse_query(question: str) -> dict[str, Any]:
 def retrieve(analysis: dict[str, Any]) -> list[dict[str, Any]]:
     """
     Retrieve relevant companies using vector search (or keyword fallback).
+    If vector search returns nothing, automatically falls back to keyword search.
     """
     embedding = embed_text(analysis["semantic_query"])
+    filters = analysis.get("filters") or {}
 
     if embedding is not None:
         results = similarity_search(
             query_embedding=embedding,
             top_k=TOP_K,
-            filters=analysis.get("filters"),
+            filters=filters,
         )
         logger.info("Vector search returned %d results", len(results))
+
+        # If vector search found nothing with filters, retry without location filter
+        if not results and filters.get("location"):
+            looser_filters = {k: v for k, v in filters.items() if k != "location"}
+            results = similarity_search(
+                query_embedding=embedding,
+                top_k=TOP_K,
+                filters=looser_filters,
+            )
+            logger.info("Retried without location filter: %d results", len(results))
+
+        # If still nothing, fall back to keyword search
+        if not results:
+            results = keyword_search(
+                keywords=analysis["keywords"],
+                top_k=TOP_K,
+                filters=None,
+            )
+            logger.info("Keyword fallback returned %d results", len(results))
     else:
         results = keyword_search(
             keywords=analysis["keywords"],
             top_k=TOP_K,
-            filters=analysis.get("filters"),
+            filters=filters,
         )
         logger.info("Keyword search returned %d results", len(results))
 
